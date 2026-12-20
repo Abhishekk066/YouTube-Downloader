@@ -4,7 +4,6 @@ import sys
 import threading
 import time
 
-
 def _wait_for_port(port: int, timeout: float = 30) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -46,7 +45,7 @@ def _start_server(port: int) -> None:
         '["http://localhost", "http://127.0.0.1", '
         f'"http://localhost:{port}", "http://127.0.0.1:{port}"]',
     )
-    os.environ.setdefault("RATE_LIMIT_PER_MINUTE", "60")
+    os.environ.setdefault("RATE_LIMIT_PER_MINUTE", "120")
     os.environ.setdefault("DEBUG", "false")
 
     if getattr(sys, "frozen", False):

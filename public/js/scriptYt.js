@@ -15,89 +15,6 @@ const secretKey = generateSecretKey(32);
 let previousVideoUrl = null;
 let activeHls = null;
 
-const platformMocks = {
-  "https://www.youtube.com/watch?v=aqz-KE-bpKQ": {
-    thumbnailUrl: "https://img.youtube.com/vi/aqz-KE-bpKQ/maxresdefault.jpg",
-    videoTitle: "Big Buck Bunny (YouTube Sample)",
-    fileName: "Yt_Converter - Big Buck Bunny (YouTube Sample)",
-    channelName: "Blender Foundation",
-    videoTimestamp: "10:34",
-    duration: 634,
-    qualityLabelMp3: [320, 256, 192, 128],
-    contentLengthMp3Sizes: ["10.1 MB", "8.1 MB", "6.1 MB", "4.0 MB"],
-    qualityLabelMp4: ["1080p", "720p", "480p", "360p"],
-    contentLengthMp4Sizes: ["120.4 MB", "75.2 MB", "45.1 MB", "25.0 MB"],
-    qualityLabelWebm: ["1080p", "720p"],
-    contentLengthWebm: ["110.2 MB", "68.5 MB"],
-    discription:
-      "A large and lovable rabbit deals with bullying forest creatures.",
-  },
-  "https://www.instagram.com/p/CG4961zjvW-/": {
-    thumbnailUrl:
-      "https://images.unsplash.com/photo-1611162617213-7d7a39e9b1d7?w=600",
-    videoTitle: "Nature & Travel Moments (Instagram Sample)",
-    fileName: "Yt_Converter - Nature & Travel Moments (Instagram Sample)",
-    channelName: "Travel Explorer",
-    videoTimestamp: "10:34",
-    duration: 634,
-    qualityLabelMp3: [128],
-    contentLengthMp3Sizes: ["4.8 MB"],
-    qualityLabelMp4: ["720p", "480p"],
-    contentLengthMp4Sizes: ["75.2 MB", "45.1 MB"],
-    qualityLabelWebm: [],
-    contentLengthWebm: [],
-    discription: "Stunning nature shots.",
-  },
-  "https://www.tiktok.com/@mrbeast/video/7376378434400783658": {
-    thumbnailUrl:
-      "https://images.unsplash.com/photo-1611605698335-8b15d27e03f3?w=600",
-    videoTitle: "Extreme Fun & Challenges (TikTok Sample)",
-    fileName: "Yt_Converter - Extreme Fun & Challenges (TikTok Sample)",
-    channelName: "MrBeast",
-    videoTimestamp: "10:34",
-    duration: 634,
-    qualityLabelMp3: [128],
-    contentLengthMp3Sizes: ["4.8 MB"],
-    qualityLabelMp4: ["720p", "540p"],
-    contentLengthMp4Sizes: ["75.2 MB", "45.1 MB"],
-    qualityLabelWebm: [],
-    contentLengthWebm: [],
-    discription: "Tiktok short challenge.",
-  },
-  "https://twitter.com/NASA/status/1780282103561339174": {
-    thumbnailUrl:
-      "https://images.unsplash.com/photo-1451187580459-43490279c0fa?w=600",
-    videoTitle: "Space Station Flyover (Twitter Sample)",
-    fileName: "Yt_Converter - Space Station Flyover (Twitter Sample)",
-    channelName: "NASA",
-    videoTimestamp: "10:34",
-    duration: 634,
-    qualityLabelMp3: [128],
-    contentLengthMp3Sizes: ["4.8 MB"],
-    qualityLabelMp4: ["720p", "360p"],
-    contentLengthMp4Sizes: ["75.2 MB", "45.1 MB"],
-    qualityLabelWebm: [],
-    contentLengthWebm: [],
-    discription: "Space station views.",
-  },
-  "https://www.facebook.com/watch/?v=10158221590472429": {
-    thumbnailUrl:
-      "https://images.unsplash.com/photo-1563986768609-322da13575f3?w=600",
-    videoTitle: "Global Connectivity Highlights (Facebook Sample)",
-    fileName: "Yt_Converter - Global Connectivity Highlights (Facebook Sample)",
-    channelName: "Meta",
-    videoTimestamp: "10:34",
-    duration: 634,
-    qualityLabelMp3: [128],
-    contentLengthMp3Sizes: ["4.8 MB"],
-    qualityLabelMp4: ["720p", "460p"],
-    contentLengthMp4Sizes: ["75.2 MB", "45.1 MB"],
-    qualityLabelWebm: [],
-    contentLengthWebm: [],
-    discription: "Facebook connectivity summary.",
-  },
-};
-
 const restoreThumbContainer = () => {
   const downloaderCon = document.getElementById("downloader");
   if (downloaderCon) {
@@ -272,19 +189,42 @@ function buildVideoPlayer(
           }
         }
       });
+      let hlsNetworkRetries = 0;
+      let hlsMediaRetries = 0;
+      const MAX_HLS_RETRIES = 3;
       activeHls.on(Hls.Events.FRAG_BUFFERED, () => {
+        hlsNetworkRetries = 0;
+        hlsMediaRetries = 0;
         bufferingIndicator.style.display = "none";
       });
       activeHls.on(Hls.Events.ERROR, function (_event, data) {
         if (data.fatal) {
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
-              activeHls.startLoad();
+              if (hlsNetworkRetries < MAX_HLS_RETRIES) {
+                hlsNetworkRetries++;
+                activeHls.startLoad();
+              } else {
+                bufferingIndicator.style.display = "none";
+                showToast("Video stream failed to load. Try another quality.", "error");
+                activeHls.destroy();
+                activeHls = null;
+              }
               break;
             case Hls.ErrorTypes.MEDIA_ERROR:
-              activeHls.recoverMediaError();
+              if (hlsMediaRetries < MAX_HLS_RETRIES) {
+                hlsMediaRetries++;
+                activeHls.recoverMediaError();
+              } else {
+                bufferingIndicator.style.display = "none";
+                showToast("Video playback error. Try another quality.", "error");
+                activeHls.destroy();
+                activeHls = null;
+              }
               break;
             default:
+              bufferingIndicator.style.display = "none";
+              showToast("Video playback failed.", "error");
               activeHls.destroy();
               activeHls = null;
               break;
@@ -377,8 +317,92 @@ function buildVideoPlayer(
   const qualityButton = document.createElement("button");
   qualityButton.id = "quality";
   qualityButton.className = "control-button";
-  qualityButton.innerHTML = "<i class='fa-solid fa-ellipsis-vertical'></i>";
+  qualityButton.title = "Quality";
+  qualityButton.innerHTML = "<i class='fa-solid fa-gear'></i>";
   controls.appendChild(qualityButton);
+
+  const fullscreenButton = document.createElement("button");
+  fullscreenButton.id = "fullscreen";
+  fullscreenButton.className = "control-button";
+  fullscreenButton.title = "Fullscreen (f)";
+  fullscreenButton.innerHTML = "<i class='fa-solid fa-expand'></i>";
+  controls.appendChild(fullscreenButton);
+
+  const toggleFullscreen = () => {
+    if (!document.fullscreenElement) {
+      if (videoContainer.requestFullscreen) {
+        videoContainer.requestFullscreen().catch(() => {});
+      } else if (video.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen();
+      }
+    } else if (document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+  };
+  fullscreenButton.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleFullscreen();
+  });
+  videoContainer.addEventListener("dblclick", (e) => {
+    if (controls.contains(e.target)) return;
+    toggleFullscreen();
+  });
+  const onFsChange = () => {
+    fullscreenButton.innerHTML = document.fullscreenElement
+      ? "<i class='fa-solid fa-compress'></i>"
+      : "<i class='fa-solid fa-expand'></i>";
+  };
+  document.addEventListener("fullscreenchange", onFsChange);
+
+  const onPlayerKeydown = (e) => {
+    if (!document.body.contains(video)) {
+      document.removeEventListener("keydown", onPlayerKeydown);
+      document.removeEventListener("fullscreenchange", onFsChange);
+      return;
+    }
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    switch (e.key.toLowerCase()) {
+      case " ":
+      case "k":
+        e.preventDefault();
+        togglePlayPause();
+        showControls();
+        break;
+      case "arrowright":
+      case "l":
+        e.preventDefault();
+        if (activeHls || video.canPlayType("application/vnd.apple.mpegurl")) {
+          video.currentTime = Math.min(
+            (durationsInSeconds || video.duration || 1e9),
+            video.currentTime + 5,
+          );
+        }
+        showControls();
+        break;
+      case "arrowleft":
+      case "j":
+        e.preventDefault();
+        video.currentTime = Math.max(0, video.currentTime - 5);
+        showControls();
+        break;
+      case "m":
+        e.preventDefault();
+        toggleMute();
+        showControls();
+        break;
+      case "f":
+        e.preventDefault();
+        toggleFullscreen();
+        break;
+      case "escape":
+        if (!document.fullscreenElement && videoModal && videoModal.style.display === "block") {
+          closePreviewModal();
+        }
+        break;
+    }
+  };
+  document.addEventListener("keydown", onPlayerKeydown);
 
   const qualityMenu = document.createElement("div");
   qualityMenu.className = "quality-menu";
@@ -443,10 +467,18 @@ function buildVideoPlayer(
   }
 
   const updateSeekBarVisuals = (absTime) => {
-    const playedPct = Math.min(100, (100 / durationsInSeconds) * absTime);
+    const safeDuration =
+      durationsInSeconds && durationsInSeconds > 0
+        ? durationsInSeconds
+        : video.duration && isFinite(video.duration) && video.duration > 0
+          ? video.duration
+          : 0;
+    const playedPct = safeDuration
+      ? Math.min(100, (100 / safeDuration) * absTime)
+      : 0;
 
     let bufferedPct = playedPct;
-    if (video.buffered.length > 0) {
+    if (safeDuration && video.buffered.length > 0) {
       const localTime = absTime - seekOffset;
       for (let i = 0; i < video.buffered.length; i++) {
         if (
@@ -454,7 +486,7 @@ function buildVideoPlayer(
           localTime <= video.buffered.end(i)
         ) {
           const bufAbsEnd = seekOffset + video.buffered.end(i);
-          bufferedPct = Math.min(100, (100 / durationsInSeconds) * bufAbsEnd);
+          bufferedPct = Math.min(100, (100 / safeDuration) * bufAbsEnd);
           break;
         }
       }
@@ -970,39 +1002,35 @@ const runDownloader = (videoUrl) => {
       setTimeout(async () => {
         try {
           let data;
-          if (platformMocks[videoUrl]) {
-            data = platformMocks[videoUrl];
-          } else {
-            const response = await fetch("/process-url", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-              },
-              body: JSON.stringify({ videoUrl, s: secretKey }),
-            });
+          const response = await fetch("/process-url", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ videoUrl, s: secretKey }),
+          });
 
-            if (!response.ok) {
-              throw new Error(`HTTP error! Status: ${response.status}`);
-            }
-
-            const dataRes = await response.text();
-
-            if (dataRes == "Can't download live Video") {
-              loader.style.display = "none";
-              stopSuggestions = false;
-              stopSearchAnimation();
-              stopMultipleReq = 0;
-              message.innerText = "";
-              showToast("Live videos cannot be downloaded", "error");
-              goBack2.click();
-              urlInput.style.outlineColor = colors[randomNumber];
-              urlInput.style.borderColor = colors[randomNumber];
-              return;
-            }
-
-            const decryptedResponse = decryptResponse(dataRes, secretKey);
-            data = JSON.parse(decryptedResponse);
+          if (!response.ok) {
+            throw new Error(`HTTP error! Status: ${response.status}`);
           }
+
+          const dataRes = await response.text();
+
+          if (dataRes == "Can't download live Video") {
+            loader.style.display = "none";
+            stopSuggestions = false;
+            stopSearchAnimation();
+            stopMultipleReq = 0;
+            message.innerText = "";
+            showToast("Live videos cannot be downloaded", "error");
+            goBack2.click();
+            urlInput.style.outlineColor = colors[randomNumber];
+            urlInput.style.borderColor = colors[randomNumber];
+            return;
+          }
+
+          const decryptedResponse = decryptResponse(dataRes, secretKey);
+          data = JSON.parse(decryptedResponse);
 
           document.getElementById("title").innerText = data.videoTitle;
           document.getElementById("channel").innerHTML =
@@ -1017,10 +1045,7 @@ const runDownloader = (videoUrl) => {
             const thumbnailEl = videoArea?.querySelector("#thumbnail");
             const loader3El = videoArea?.querySelector("#loader3");
 
-            let streamUrl = videoUrl;
-            if (platformMocks[videoUrl]) {
-              streamUrl = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
-            }
+            const streamUrl = videoUrl;
 
             if (thumbnailEl && data.thumbnailUrl) {
               if (loader3El) loader3El.style.display = "none";
@@ -1213,27 +1238,6 @@ const runDownloader = (videoUrl) => {
                   return;
                 }
 
-                // Intercept sample platform mock downloads
-                if (platformMocks[videoUrl]) {
-                  const dummyLink = document.createElement("a");
-                  dummyLink.href =
-                    "https://storage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4";
-                  if (type === "audio") {
-                    dummyLink.download = `${fileName}_${val}k.mp3`;
-                  } else {
-                    dummyLink.download = `${fileName}_${val}.mp4`;
-                  }
-                  dummyLink.target = "_blank";
-                  document.body.appendChild(dummyLink);
-                  dummyLink.click();
-                  document.body.removeChild(dummyLink);
-                  showToast(
-                    "Download started successfully (Sample File)",
-                    "success",
-                  );
-                  return;
-                }
-
                 // Real download triggers
                 if (type === "audio") {
                   audioDownload(fileName, videoUrl, val, btn);
@@ -1386,7 +1390,7 @@ const runDownloader = (videoUrl) => {
           if (targetBtn) {
             targetBtn.disabled = false;
             targetBtn.style.cursor = "";
-            targetBtn.style.backgroundColor = colorsHover[randomNumber];
+            targetBtn.style.backgroundColor = "";
           }
           allButtons.forEach((btn) => {
             btn.disabled = false;
@@ -1412,7 +1416,8 @@ const runDownloader = (videoUrl) => {
     function videoDownload(_fileName, _videoUrl, values, btnEl) {
       const height = values.replace(/p.*/, "");
       const formatSelector =
-        `bestvideo[height<=${height}][ext=mp4]+bestaudio[ext=m4a]` +
+        `bestvideo[height<=${height}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]` +
+        `/bestvideo[height<=${height}][ext=mp4]+bestaudio[ext=m4a]` +
         `/bestvideo[height<=${height}]+bestaudio` +
         `/best[height<=${height}]`;
       startDownloadJob(formatSelector, btnEl);
@@ -1421,6 +1426,7 @@ const runDownloader = (videoUrl) => {
     async function convertImage(videoUrl) {
       const thumbnailUrlWebp = document.getElementById("thumbnail");
       const loader3 = document.getElementById("loader3");
+      if (!thumbnailUrlWebp || !loader3) return;
       loader3.style.display = "block";
       if (window.innerWidth > 768) {
         loader3.style.marginTop = "5.5rem";
@@ -1582,8 +1588,11 @@ let suggestTimeoutId;
 const suggestKeyword = () => {
   clearTimeout(suggestTimeoutId);
   suggestTimeoutId = setTimeout(async () => {
+    if (stopSuggestions) {
+      return;
+    }
     const query = urlInput.value.trim();
-    if (query.length == 0) {
+    if (query.length == 0 || /^https?:\/\//i.test(query) || supportedUrlReg.test(query)) {
       return;
     }
     if (query.length >= 50) {
@@ -1786,18 +1795,17 @@ const searchNext = async (info, data) => {
     flag = 0;
     predl(newData);
   } catch (e) {
+    flag = 0;
     console.error(e);
   }
 };
 
 function search() {
   cleanupActivePlayer();
-  flag++;
-  if (flag > 1) {
-    console.log("multiple req");
+  const info = urlInput.value.trim();
+  if (info.length == 0) {
     return;
   }
-  const info = urlInput.value;
   if (extractVideoId(info) !== null && linkReg.test(info)) {
     runDownloader(info);
     return;
@@ -1813,7 +1821,9 @@ function search() {
     return;
   }
 
-  if (info.length == 0) {
+  flag++;
+  if (flag > 1) {
+    console.log("multiple req");
     return;
   }
 
@@ -1897,6 +1907,7 @@ function search() {
         goBack.style.display = "none";
       };
     } catch (error) {
+      flag = 0;
       console.error("Error:", error);
       loader.style.display = "none";
       stopSearchAnimation();
@@ -1967,27 +1978,55 @@ const renderResults = (data, info) => {
   predl(data);
 };
 
+const _avatarColors = [
+  "#7c3aed",
+  "#2563eb",
+  "#0d9488",
+  "#db2777",
+  "#ea580c",
+  "#059669",
+  "#4f46e5",
+];
+
+function _avatarColorFor(name) {
+  const s = String(name || "Y");
+  let hash = 0;
+  for (let i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) | 0;
+  return _avatarColors[Math.abs(hash) % _avatarColors.length];
+}
+
 function htmlContent(data) {
   if (data.titles.length !== 0) {
     searchCon.animate([{ opacity: 0.5 }, { opacity: 1 }], { duration: 300 });
   }
   searchCon.innerHTML = data.titles
-    .map(
-      (title, index) => `
+    .map((title, index) => {
+      const owner = data.ownerName[index] || "";
+      const initial = (owner.trim()[0] || title.trim()[0] || "Y").toUpperCase();
+      const avatarBg = _avatarColorFor(owner);
+      const views = data.videoView[index] ? `${data.videoView[index]} views` : "";
+      const upload = data.videoUpload[index] || "";
+      const metaTail = [views, upload].filter(Boolean).join(" • ");
+      return `
   <div class="s-inner-con">
     <div class="s-thumb">
-      <img src="${data.thumbnails[index]}" alt=" thumbnail image" class="s-thumbnail" />
+      <img src="${data.thumbnails[index]}" alt="thumbnail image" class="s-thumbnail" loading="lazy" />
       <div class="s-timeStamp">${data.videoTimestamps[index]}</div>
-       <div class="loadCon" id="loaderCon${index}"></div>
+      <div class="loadCon" id="loaderCon${index}"></div>
     </div>
-    <div class="s-view-upload">${data.ownerName[index]} . ${data.videoView[index]} views ${data.videoUpload[index]}</div>
-    <div class="s-title">${title}</div>
+    <div class="s-meta-row">
+      <div class="s-avatar" style="background:${avatarBg};">${initial}</div>
+      <div class="s-meta-text">
+        <div class="s-title">${title}</div>
+        <div class="s-view-upload"><span class="s-channel">${owner}</span>${metaTail ? ` · ${metaTail}` : ""}</div>
+      </div>
+    </div>
     <div class="s-btn">
-      <button type="button" class="btn-pre">Preview</button>
-      <button type="Button" class="btn-dl"><i class="fa-solid fa-download"></i></button>
+      <button type="button" class="btn-pre"><i class="fa-solid fa-play"></i><span>Play</span></button>
+      <button type="button" class="btn-dl" title="Download"><i class="fa-solid fa-download"></i><span>Download</span></button>
     </div>
-  </div>`,
-    )
+  </div>`;
+    })
     .join("");
 }
 
@@ -2018,13 +2057,11 @@ function predl(data) {
     const btnPreInf = document.querySelectorAll(".btn-pre")[index];
 
     function handleMouseOver() {
-      btnPreInf.innerHTML = "Play";
-      btnPreInf.animate([{ opacity: 0.6 }, { opacity: 1 }], { duration: 200 });
+      btnPreInf.innerHTML = '<i class="fa-solid fa-play"></i><span>Play</span>';
     }
 
     function handleMouseOut() {
-      btnPreInf.innerHTML = "Preview";
-      btnPreInf.animate([{ opacity: 0.8 }, { opacity: 1 }], { duration: 200 });
+      btnPreInf.innerHTML = '<i class="fa-solid fa-play"></i><span>Play</span>';
     }
 
     function handleResize() {
@@ -2126,6 +2163,8 @@ const closePreviewModal = () => {
     const video = videoPlayerWrapper.querySelector("video");
     if (video) {
       video.pause();
+      video.removeAttribute("src");
+      video.load();
     }
     if (activeHls) {
       activeHls.destroy();

@@ -830,7 +830,8 @@ header.masthead {
   position: relative;
   background-color: #0c0c14;
   background-size: cover;
-  padding-top: 12rem !important;
+  padding-top: 5rem !important;
+  padding-bottom: 10rem !important;
 }
 
 header.masthead .overlay {
@@ -845,8 +846,8 @@ header.masthead .overlay {
 
 @media (max-width: 768px) {
   header.masthead {
-    padding-top: 8rem !important;
-    padding-bottom: 8rem !important;
+    padding-top: 4rem !important;
+    padding-bottom: 10rem !important;
   }
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build_macos.sh — builds YouTube Downloader.app and packages it into a DMG
-# Usage: cd backend && ./build_macos.sh
+# Usage: ./build_macos.sh
 set -euo pipefail
 
 APP_NAME="YouTube Downloader"

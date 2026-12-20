@@ -3,7 +3,7 @@ import logging
 import os
 
 from app.config.settings import settings
-from app.services.downloader import _ydl_base, YoutubeDL
+from app.services.downloader import _extract_with_fallback, _ydl_base
 from app.store import update_job
 
 logger = logging.getLogger(__name__)
@@ -53,22 +53,27 @@ async def run_download(job_id: str, url: str, format_id: str) -> None:
     try:
         await asyncio.to_thread(_run_yt_dlp, ydl_opts, url)
 
+        partial_exts = (".part", ".ytdl", ".temp", ".aria2")
         file_path = next(
             (
                 os.path.join(output_dir, f)
                 for f in sorted(os.listdir(output_dir))
                 if f.startswith(job_id)
+                and not f.endswith(partial_exts)
+                and os.path.isfile(os.path.join(output_dir, f))
+                and os.path.getsize(os.path.join(output_dir, f)) > 0
             ),
             None,
         )
-        final_filename = None
-        if file_path:
-            raw_name = os.path.basename(file_path)
-            if raw_name.startswith(f"{job_id}_"):
-                cleaned_name = raw_name[len(job_id) + 1 :]
-            else:
-                cleaned_name = raw_name
-            final_filename = f"Yt_Converter - {cleaned_name}"
+        if not file_path:
+            raise RuntimeError("Downloaded file not found after yt-dlp")
+
+        raw_name = os.path.basename(file_path)
+        if raw_name.startswith(f"{job_id}_"):
+            cleaned_name = raw_name[len(job_id) + 1 :]
+        else:
+            cleaned_name = raw_name
+        final_filename = f"Yt_Converter - {cleaned_name}"
 
         await update_job(
             job_id,
@@ -84,5 +89,4 @@ async def run_download(job_id: str, url: str, format_id: str) -> None:
 
 
 def _run_yt_dlp(opts: dict, url: str) -> None:
-    with YoutubeDL(opts) as ydl:
-        ydl.extract_info(url, download=True)
+    _extract_with_fallback(opts, url, download=True)

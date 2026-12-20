@@ -3,12 +3,13 @@ import base64
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
 import time as _time
 import uuid
 from typing import List
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 # pyrefly: ignore [missing-import]
 import httpx
@@ -37,7 +38,14 @@ from app.services.downloader import (
     get_suggestions,
     get_video_info,
 )
-from app.services.media import sanitize_filename, stream_fmp4, stream_hls_segment, stream_merged_video
+from app.services.media import (
+    _DEFAULT_UA,
+    build_ffmpeg_header_args,
+    sanitize_filename,
+    stream_fmp4,
+    stream_hls_segment,
+    stream_merged_video,
+)
 from app.services.search import build_search_results
 from app.store import create_job, get_job
 from app.tasks.downloader import run_download
@@ -53,13 +61,35 @@ _HLS_TTL = 1800
 
 
 _keyframe_cache: dict[str, dict] = {}
+_KEYFRAME_CACHE_MAX = 128
 
-async def _find_nearest_keyframe(video_url: str, target_time: float) -> float:
+
+async def _run_ffmpeg_frame(cmd: list[str]) -> tuple[int, bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await proc.communicate()
+    return proc.returncode, stdout, stderr
+
+
+async def _find_nearest_keyframe(
+    video_url: str,
+    target_time: float,
+    video_headers: dict | None = None,
+) -> float:
     """Return the closest keyframe PTS timestamp (seconds) before or at target_time, using a cached index if available."""
     if target_time <= 0.0:
         return 0.0
 
+    # Avoid repeated 5s ffprobe timeouts over a proxy (e.g. WARP on VPS)
+    if settings.PROXY_URL:
+        return target_time
+
     if video_url not in _keyframe_cache:
+        if len(_keyframe_cache) >= _KEYFRAME_CACHE_MAX:
+            _keyframe_cache.pop(next(iter(_keyframe_cache)))
         _keyframe_cache[video_url] = {
             "pts": set(),
             "intervals": []
@@ -82,11 +112,13 @@ async def _find_nearest_keyframe(video_url: str, target_time: float) -> float:
     start_window = max(0.0, target_time - 10.0)
     end_window = target_time + 5.0
 
-    ffprobe = settings.FFMPEG_BIN.replace("ffmpeg", "ffprobe")
-    ua = settings.USER_AGENT or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ff_dir = os.path.dirname(settings.FFMPEG_BIN)
+    ff_base = os.path.basename(settings.FFMPEG_BIN).replace("ffmpeg", "ffprobe")
+    ffprobe = os.path.join(ff_dir, ff_base) if ff_dir else ff_base
+    hdr_args = build_ffmpeg_header_args(video_headers)
     cmd = [
         ffprobe, "-v", "error",
-        "-headers", f"User-Agent: {ua}\r\n",
+        *hdr_args,
         "-skip_frame", "nokey",
         "-select_streams", "v:0",
         "-show_frames",
@@ -148,16 +180,64 @@ async def _resolve_preview(url: str, q: str) -> dict:
     mp4_fmts = _best_mp4_formats(formats)
     vid_fmt = min(mp4_fmts, key=lambda f: abs((f.get("height") or 0) - target_h)) if mp4_fmts else None
     aud_fmt = _best_audio_format(formats)
-    if not vid_fmt or not aud_fmt:
-        raise HTTPException(400, f"Quality {q} unavailable")
-    result = {
-        "video_url": vid_fmt["url"],
-        "audio_url": aud_fmt["url"],
-        "duration": int(info.get("duration") or 0),
-        "expires": now + _PREVIEW_TTL,
-    }
-    _preview_cache[key] = result
-    return result
+
+    if vid_fmt and aud_fmt:
+        result = {
+            "video_url": vid_fmt["url"],
+            "audio_url": aud_fmt["url"],
+            "video_headers": vid_fmt.get("http_headers"),
+            "audio_headers": aud_fmt.get("http_headers"),
+            "duration": int(info.get("duration") or 0),
+            "expires": now + _PREVIEW_TTL,
+        }
+        _preview_cache[key] = result
+        return result
+
+    comb_fmt = _best_combined_mp4_format(formats, target_h)
+    if not comb_fmt:
+        any_combined = [
+            f for f in formats
+            if f.get("url")
+            and f.get("vcodec", "none") not in (None, "none")
+            and f.get("acodec", "none") not in (None, "none")
+        ]
+        if any_combined:
+            comb_fmt = min(any_combined, key=lambda f: abs((f.get("height") or 0) - target_h))
+
+    if comb_fmt:
+        result = {
+            "video_url": comb_fmt["url"],
+            "audio_url": None,
+            "video_headers": comb_fmt.get("http_headers"),
+            "audio_headers": None,
+            "duration": int(info.get("duration") or 0),
+            "expires": now + _PREVIEW_TTL,
+        }
+        _preview_cache[key] = result
+        return result
+
+    # Final fallback: any video-only mp4 + best audio
+    any_vid = [
+        f for f in formats
+        if f.get("url")
+        and f.get("ext") == "mp4"
+        and f.get("vcodec", "none") not in (None, "none")
+        and f.get("acodec") in (None, "none")
+    ]
+    if any_vid and aud_fmt:
+        vf = min(any_vid, key=lambda f: abs((f.get("height") or 0) - target_h))
+        result = {
+            "video_url": vf["url"],
+            "audio_url": aud_fmt["url"],
+            "video_headers": vf.get("http_headers"),
+            "audio_headers": aud_fmt.get("http_headers"),
+            "duration": int(info.get("duration") or 0),
+            "expires": now + _PREVIEW_TTL,
+        }
+        _preview_cache[key] = result
+        return result
+
+    raise HTTPException(400, f"Quality {q} unavailable")
 
 
 def _fmt_size(size_bytes: int) -> str:
@@ -206,8 +286,11 @@ def _best_mp4_formats(formats: list[dict]) -> list[dict]:
                 by_height[h] = f
             else:
                 cur = by_height[h]
-                cur_tbr = cur.get("tbr") or 0
-                if tbr > cur_tbr:
+                cur_is_http = (cur.get("protocol") or "https") in ("http", "https")
+                new_is_http = (f.get("protocol") or "https") in ("http", "https")
+                if new_is_http and not cur_is_http:
+                    by_height[h] = f
+                elif new_is_http == cur_is_http and (f.get("tbr") or 0) > (cur.get("tbr") or 0):
                     by_height[h] = f
     return sorted(by_height.values(), key=lambda x: x.get("height", 0), reverse=True)
 
@@ -282,7 +365,6 @@ async def job_status(job_id: str):
 
 @router.get("/api/media/file/{job_id}", tags=["media"])
 async def download_file(job_id: str):
-    import mimetypes
     job = get_job(job_id)
     if not job or job.status != "completed" or not job.file_path or not os.path.exists(job.file_path):
         raise HTTPException(status_code=404, detail="File not found or not ready")
@@ -317,6 +399,8 @@ async def preview_image(body: PreviewImageRequest):
             f"data:{r.headers.get('content-type', 'image/webp')};base64,{base64.b64encode(r.content).decode()}"
             for r in responses
             if not isinstance(r, Exception)
+            and r.status_code == 200
+            and r.headers.get("content-type", "").startswith("image/")
         ]
         return Response(encrypt_response(thumbnails, body.s), media_type="application/json")
     except Exception as exc:
@@ -364,15 +448,28 @@ async def video_preview(url: str = Query(...), q: str = Query(...)):
             and f.get("acodec") in (None, "none")
         ]
         vid_fmt = min(vid_formats, key=lambda f: abs((f.get("height") or 0) - target_h)) if vid_formats else None
-        if not vid_fmt:
+        aud_fmt = _best_audio_format(formats) if vid_fmt else None
+
+        if vid_fmt and aud_fmt:
+            return StreamingResponse(
+                stream_merged_video(
+                    vid_fmt["url"],
+                    aud_fmt["url"],
+                    video_headers=vid_fmt.get("http_headers"),
+                    audio_headers=aud_fmt.get("http_headers"),
+                ),
+                media_type="video/mp4",
+            )
+
+        comb_fmt = _best_combined_mp4_format(formats, target_h)
+        if not comb_fmt:
             raise HTTPException(status_code=400, detail=f"Quality {q} unavailable")
-
-        aud_fmt = _best_audio_format(formats)
-        if not aud_fmt:
-            raise HTTPException(status_code=400, detail="No audio stream found")
-
         return StreamingResponse(
-            stream_merged_video(vid_fmt["url"], aud_fmt["url"]),
+            stream_merged_video(
+                comb_fmt["url"],
+                None,
+                video_headers=comb_fmt.get("http_headers"),
+            ),
             media_type="video/mp4",
         )
     except HTTPException:
@@ -391,7 +488,13 @@ async def preview_stream(
     try:
         cached = await _resolve_preview(url, q)
         return StreamingResponse(
-            stream_fmp4(cached["video_url"], cached["audio_url"], t),
+            stream_fmp4(
+                cached["video_url"],
+                cached["audio_url"],
+                t,
+                video_headers=cached.get("video_headers"),
+                audio_headers=cached.get("audio_headers"),
+            ),
             media_type="video/mp4",
             headers={
                 "X-Video-Duration": str(cached["duration"]),
@@ -419,67 +522,20 @@ async def preview_frame(
         dur = float(cached["duration"] or 0)
         t_val = max(0.0, min(dur, t) if dur > 0 else t)
 
-        ua = settings.USER_AGENT or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        hdr_args = build_ffmpeg_header_args(cached.get("video_headers"))
+        base_out = ["-vframes", "1", "-vcodec", "mjpeg", "-q:v", "6", "-f", "image2pipe", "-loglevel", "error", "pipe:1"]
         if t_val == 0.0:
-            cmd = [
-                settings.FFMPEG_BIN,
-                "-user_agent", ua,
-                "-i", video_url,
-                "-vframes", "1",
-                "-vcodec", "mjpeg",
-                "-q:v", "6",
-                "-f", "image2pipe",
-                "-loglevel", "error",
-                "pipe:1",
-            ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await proc.communicate()
+            cmd = [settings.FFMPEG_BIN, *hdr_args, "-i", video_url, *base_out]
+            rc, stdout, stderr = await _run_ffmpeg_frame(cmd)
         else:
-            cmd = [
-                settings.FFMPEG_BIN,
-                "-user_agent", ua,
-                "-ss", f"{t_val:.3f}",
-                "-i", video_url,
-                "-vframes", "1",
-                "-vcodec", "mjpeg",
-                "-q:v", "6",
-                "-f", "image2pipe",
-                "-loglevel", "error",
-                "pipe:1",
-            ]
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await proc.communicate()
-            
-            if proc.returncode != 0 and t_val < 2.0:
+            cmd = [settings.FFMPEG_BIN, *hdr_args, "-ss", f"{t_val:.3f}", "-i", video_url, *base_out]
+            rc, stdout, stderr = await _run_ffmpeg_frame(cmd)
+            if rc != 0 and t_val < 2.0:
                 logger.warning("Input seeking failed at t=%s, falling back to output seeking", t_val)
-                cmd = [
-                    settings.FFMPEG_BIN,
-                    "-user_agent", ua,
-                    "-i", video_url,
-                    "-ss", f"{t_val:.3f}",
-                    "-vframes", "1",
-                    "-vcodec", "mjpeg",
-                    "-q:v", "6",
-                    "-f", "image2pipe",
-                    "-loglevel", "error",
-                    "pipe:1",
-                ]
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, stderr = await proc.communicate()
+                cmd = [settings.FFMPEG_BIN, *hdr_args, "-i", video_url, "-ss", f"{t_val:.3f}", *base_out]
+                rc, stdout, stderr = await _run_ffmpeg_frame(cmd)
 
-        if proc.returncode != 0 or not stdout:
+        if rc != 0 or not stdout:
             logger.error("preview_frame FFmpeg error: %s", stderr.decode())
             raise HTTPException(status_code=500, detail="Failed to extract frame")
 
@@ -519,6 +575,8 @@ async def hls_manifest(
         _hls_cache[stream_id] = {
             "video_url": video_url,
             "audio_url": audio_url,
+            "video_headers": cached.get("video_headers"),
+            "audio_headers": cached.get("audio_headers"),
             "duration": dur,
             "segments": segments,
             "expires": _time.time() + _HLS_TTL,
@@ -556,20 +614,29 @@ async def hls_segment(stream_id: str, idx: int):
     seg_start, seg_dur = segments[idx]
     video_url = stream["video_url"]
     audio_url = stream["audio_url"]
+    video_headers = stream.get("video_headers")
+    audio_headers = stream.get("audio_headers")
 
     # Align segment start exactly on the nearest keyframe
-    kf_start = await _find_nearest_keyframe(video_url, seg_start)
+    kf_start = await _find_nearest_keyframe(video_url, seg_start, video_headers=video_headers)
 
     # Align segment end on the next keyframe to avoid gaps and overlaps
     if idx + 1 < len(segments):
         seg_start_next, _ = segments[idx + 1]
-        kf_start_next = await _find_nearest_keyframe(video_url, seg_start_next)
+        kf_start_next = await _find_nearest_keyframe(video_url, seg_start_next, video_headers=video_headers)
         kf_dur = max(0.1, kf_start_next - kf_start)
     else:
         kf_dur = max(0.1, stream["duration"] - kf_start)
 
     return StreamingResponse(
-        stream_hls_segment(video_url, audio_url, kf_start, kf_dur),
+        stream_hls_segment(
+            video_url,
+            audio_url,
+            kf_start,
+            kf_dur,
+            video_headers=video_headers,
+            audio_headers=audio_headers,
+        ),
         media_type="video/MP2T",
     )
 
@@ -670,10 +737,24 @@ async def process_url(body: ProcessUrlRequest):
 
 
         mp4_fmts = _best_mp4_formats(formats)
+        if not mp4_fmts:
+            # Fallback for platforms that only provide combined MP4 streams (Instagram, TikTok, Twitter, Facebook)
+            by_h: dict[int, dict] = {}
+            for f in formats:
+                if (
+                    f.get("ext") == "mp4"
+                    and f.get("vcodec", "none") not in (None, "none")
+                    and f.get("height")
+                ):
+                    h = f["height"]
+                    if h not in by_h or (f.get("tbr") or 0) > (by_h[h].get("tbr") or 0):
+                        by_h[h] = f
+            mp4_fmts = sorted(by_h.values(), key=lambda x: x.get("height", 0), reverse=True)
         quality_mp4 = [f'{f.get("height", "")}p' for f in mp4_fmts]
         size_mp4 = [
             _fmt_size(
-                int(f.get("filesize") or f.get("filesize_approx") or 0) + int(128 * 1000 * duration / 8)
+                int(f.get("filesize") or f.get("filesize_approx") or 0)
+                + (int(128 * 1000 * duration / 8) if f.get("acodec") in (None, "none") else 0)
             )
             for f in mp4_fmts
         ]
@@ -714,15 +795,12 @@ async def process_url(body: ProcessUrlRequest):
 
 @router.get("/proxy-image")
 async def proxy_image(url: str = Query(...)):
-    from urllib.parse import urlparse as _urlparse
-    parsed = _urlparse(url)
+    parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise HTTPException(status_code=400, detail="Invalid URL")
     try:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            }
+            headers = {"User-Agent": settings.USER_AGENT or _DEFAULT_UA}
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             content_type = resp.headers.get("content-type", "image/jpeg")

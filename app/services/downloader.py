@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Optional
 
 import shutil
@@ -30,8 +31,13 @@ def _cookiefile_lock(cookiefile: str):
         lock_file.close()
 
 
+_ydl_init_lock = threading.Lock()
+_ydl_initialized = False
+
+
 @contextmanager
 def YoutubeDL(opts: dict):
+    global _ydl_initialized
     cookiefile = opts.get("cookiefile")
     temp_path = None
     if cookiefile and os.path.isfile(cookiefile):
@@ -46,11 +52,21 @@ def YoutubeDL(opts: dict):
         except Exception as e:
             logger.error("Failed to copy cookies to temp path: %s", e)
     try:
-        with _raw_yt_dlp.YoutubeDL(opts) as ydl:
-            yield ydl
+        # Serialize the very first YoutubeDL init so yt-dlp plugins aren't registered twice concurrently
+        if not _ydl_initialized:
+            with _ydl_init_lock:
+                if not _ydl_initialized:
+                    ydl = _raw_yt_dlp.YoutubeDL(opts)
+                    _ydl_initialized = True
+                else:
+                    ydl = _raw_yt_dlp.YoutubeDL(opts)
+        else:
+            ydl = _raw_yt_dlp.YoutubeDL(opts)
+        with ydl as ydl_ctx:
+            yield ydl_ctx
     finally:
         if temp_path and os.path.exists(temp_path):
-            if cookiefile:
+            if cookiefile and os.path.getsize(temp_path) > 0:
                 try:
                     with _cookiefile_lock(cookiefile):
                         shutil.copy2(temp_path, cookiefile)
@@ -64,6 +80,62 @@ def YoutubeDL(opts: dict):
                 logger.warning("Failed to remove temporary cookies file %s: %s", temp_path, e)
 
 
+_BOT_ERROR_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "login_required",
+    "the page needs to be reloaded",
+    "cookies are no longer valid",
+    "http error 403",
+)
+
+
+def is_bot_or_cookie_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _BOT_ERROR_MARKERS)
+
+
+def build_fallback_opts(base_opts: dict, attempt: int) -> dict | None:
+    """Return fallback yt-dlp options when YouTube triggers bot/cookie checks."""
+    if attempt == 1:
+        ea = dict(base_opts.get("extractor_args") or {})
+        ea["youtube"] = {
+            **(ea.get("youtube") or {}),
+            "player_client": ["tv_embedded", "web_embedded", "android_vr"],
+        }
+        return {**base_opts, "extractor_args": ea}
+    if attempt == 2 and base_opts.get("cookiefile"):
+        stripped = {k: v for k, v in base_opts.items() if k != "cookiefile"}
+        ea = dict(stripped.get("extractor_args") or {})
+        ea["youtube"] = {
+            **(ea.get("youtube") or {}),
+            "player_client": ["android_vr", "tv_embedded"],
+        }
+        return {**stripped, "extractor_args": ea}
+    return None
+
+
+def _extract_with_fallback(opts: dict, url: str, download: bool = False):
+    cur_opts = opts
+    attempt = 0
+    while True:
+        try:
+            with YoutubeDL(cur_opts) as ydl:
+                return ydl.extract_info(url, download=download)
+        except Exception as exc:
+            attempt += 1
+            nxt = build_fallback_opts(opts, attempt) if is_bot_or_cookie_error(exc) else None
+            if not nxt:
+                raise
+            logger.warning(
+                "yt-dlp bot/cookie error on %s (attempt %d): %s — retrying with fallback",
+                url,
+                attempt,
+                str(exc)[:180],
+            )
+            cur_opts = nxt
+
+
 def _ydl_base() -> dict:
     from app.config.settings import settings
     opts: dict = {
@@ -71,7 +143,6 @@ def _ydl_base() -> dict:
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 20,
-        "cachedir": False,
         "remote_components": ["ejs:github"],
         "extractor_args": {
             "youtubepot-bgutilhttp": {
@@ -79,18 +150,19 @@ def _ydl_base() -> dict:
             }
         },
     }
-    if settings.COOKIES_FILE and os.path.isfile(settings.COOKIES_FILE):
+    if settings.COOKIES_FILE and os.path.isfile(settings.COOKIES_FILE) and os.path.getsize(settings.COOKIES_FILE) > 0:
         opts["cookiefile"] = settings.COOKIES_FILE
     elif settings.COOKIES_FILE:
         logger.warning(
-            "COOKIES_FILE=%s is set but is not a regular file (got overwritten by a directory? "
-            "check the docker bind mount) — proceeding with no cookies",
+            "COOKIES_FILE=%s is set but is missing, empty, or not a regular file — proceeding without cookies",
             settings.COOKIES_FILE,
         )
     elif settings.COOKIES_FROM_BROWSER:
         opts["cookiesfrombrowser"] = (settings.COOKIES_FROM_BROWSER,)
     if settings.USER_AGENT:
         opts["user_agent"] = settings.USER_AGENT
+    if settings.PROXY_URL:
+        opts["proxy"] = settings.PROXY_URL
     return opts
 
 
@@ -121,14 +193,14 @@ def detect_platform(url: str) -> str:
 async def get_video_info(url: str) -> dict:
     import time as _time
     now = _time.monotonic()
+    stale = [k for k, (ts, _) in _info_cache.items() if now - ts >= _INFO_TTL]
+    for k in stale:
+        del _info_cache[k]
     if url in _info_cache:
-        ts, cached = _info_cache[url]
-        if now - ts < _INFO_TTL:
-            return cached
+        return _info_cache[url][1]
 
     def _fetch() -> dict:
-        with YoutubeDL({**_ydl_base(), "skip_download": True}) as ydl:
-            return ydl.extract_info(url, download=False)
+        return _extract_with_fallback({**_ydl_base(), "skip_download": True}, url, download=False)
 
     info = await asyncio.to_thread(_fetch)
     _info_cache[url] = (now, info)
@@ -155,11 +227,14 @@ async def get_suggestions(query: str) -> list[str]:
             return []
 
 
+_PARTIAL_EXTS = (".part", ".ytdl", ".temp", ".aria2")
+
+
 def _find_cached(output_dir: str, cache_key: str) -> Optional[str]:
     if not os.path.isdir(output_dir):
         return None
     for fname in sorted(os.listdir(output_dir)):
-        if fname.startswith(cache_key):
+        if fname.startswith(cache_key) and not fname.endswith(_PARTIAL_EXTS):
             fpath = os.path.join(output_dir, fname)
             if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
                 return fpath
@@ -192,7 +267,8 @@ async def download_video_cached(url: str, height: int, output_dir: str, ffmpeg_b
         opts = _ydl_opts_base(output_tpl, ffmpeg_bin)
         opts.update({
             "format": (
-                f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]"
+                f"bestvideo[height<={height}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]"
+                f"/bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]"
                 f"/bestvideo[height<={height}]+bestaudio"
                 f"/best[height<={height}]"
             ),
@@ -200,8 +276,7 @@ async def download_video_cached(url: str, height: int, output_dir: str, ffmpeg_b
         })
 
         def _run() -> None:
-            with YoutubeDL(opts) as ydl:
-                ydl.extract_info(url, download=True)
+            _extract_with_fallback(opts, url, download=True)
 
         await asyncio.to_thread(_run)
 
@@ -237,8 +312,7 @@ async def download_audio_cached(url: str, bitrate: int, output_dir: str, ffmpeg_
         })
 
         def _run() -> None:
-            with YoutubeDL(opts) as ydl:
-                ydl.extract_info(url, download=True)
+            _extract_with_fallback(opts, url, download=True)
 
         await asyncio.to_thread(_run)
 

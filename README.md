@@ -24,15 +24,15 @@ Built with **FastAPI** + **yt-dlp**, served as a single Docker container with a 
 
 ```bash
 # 1. Clone
-git clone https://github.com/yourname/youtube-downloader.git
-cd youtube-downloader/backend
+git clone https://github.com/Abhishekk066/YouTube-Downloader.git
+cd YouTube-Downloader
 
 # 2. Configure
 cp .env.example .env.production
 # Edit .env.production — set DEFAULT_SECRET_KEY and ALLOWED_ORIGINS
 
 # 3. Run
-docker compose -f docker-compose.yml up -d
+docker compose up -d
 ```
 
 The app is now available at `http://localhost:6670`.
@@ -52,6 +52,9 @@ Copy `.env.example` to `.env` (development) or `.env.production` (Docker).
 | `RATE_LIMIT_PER_MINUTE` | `30` | Max requests per IP per minute |
 | `FFMPEG_BIN` | `ffmpeg` | Path to ffmpeg binary |
 | `COOKIES_FILE` | — | Path to a Netscape `cookies.txt` (bypasses login walls) |
+| `COOKIES_FROM_BROWSER` | — | Browser name to load cookies from automatically (e.g. `chrome`) |
+| `BGUTIL_PROVIDER_URL` | `http://127.0.0.1:4416` | URL for the bgutil PO token provider |
+| `PROXY_URL` | — | Optional proxy URL (e.g. WARP SOCKS/HTTP proxy) |
 | `USER_AGENT` | — | Browser UA that exported `cookies.txt` |
 | `HOST` | `0.0.0.0` | Bind address |
 | `PORT` | `6670` | Bind port |
@@ -140,7 +143,6 @@ GET /preview/stream?url=<url>&q=360p&t=0
 ### Setup
 
 ```bash
-cd backend
 python -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
@@ -165,7 +167,7 @@ pytest
 ## Project Structure
 
 ```
-backend/
+.
 ├── app/
 │   ├── api/
 │   │   └── routes.py        # All HTTP endpoints
@@ -185,9 +187,12 @@ backend/
 │   └── main.py              # FastAPI app, CORS, rate limiter, lifespan
 ├── public/                  # Bundled frontend (HTML/CSS/JS)
 ├── tests/
+├── desktop_app.py           # Optional macOS desktop wrapper (pywebview)
+├── build_macos.sh           # Builds macOS .app / DMG bundle
 ├── Dockerfile
 ├── docker-compose.yml
 ├── docker-compose.prod.yml
+├── pytest.ini
 ├── requirements.txt
 └── .env.example
 ```
@@ -197,15 +202,16 @@ backend/
 ## Docker Compose (Production)
 
 ```bash
-docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 ```
 
-The production compose file starts two services:
+The compose stack starts three services:
 
+- **warp** — Cloudflare WARP proxy container
 - **bgutil** — solves YouTube's bot-detection JS challenges
-- **api** — the FastAPI app, proxied through bgutil
+- **api** — the FastAPI app
 
-A named volume (`yt-dlp-cache`) persists the yt-dlp cache across restarts.
+Named volumes (`yt-dlp-cache` and `warp-data`) persist cache and WARP state across restarts.
 
 ---
 

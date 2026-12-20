@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     COOKIES_FILE: str = ""
     COOKIES_FROM_BROWSER: str = ""
     BGUTIL_PROVIDER_URL: str = "http://127.0.0.1:4416"
+    PROXY_URL: str = ""
     USER_AGENT: str = ""
 
 

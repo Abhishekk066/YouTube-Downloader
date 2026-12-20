@@ -49,18 +49,16 @@
   order: -1;
   flex: 0 0 100%;
   width: 100%;
-  padding: 0;
+  padding: 6px 0 4px;
   -webkit-appearance: none;
   appearance: none;
-  height: 5px;
-  background: rgba(255, 255, 255, 0.2);
+  height: 3px;
+  background: rgba(255, 255, 255, 0.25);
   background-clip: content-box;
   border-radius: 2px;
   cursor: pointer;
   outline: none;
-  transition:
-    height 0.1s ease,
-    padding 0.1s ease;
+  transition: height 0.12s ease;
   box-sizing: content-box;
   position: relative;
 }
@@ -68,7 +66,7 @@
 #seek-bar:hover,
 #seek-bar:active {
   height: 5px;
-  padding: 00;
+  padding: 5px 0 3px;
 }
 
 #seek-bar::-webkit-slider-runnable-track {
@@ -329,33 +327,34 @@
 }
 
 .vid-info {
-  padding: 12px 16px 14px;
+  padding: 14px 18px 16px;
   background: #0f0f0f;
-  border-top: 1px solid rgba(255, 255, 255, 0.05);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
+  text-align: left;
 }
 
 .vid-info-title {
-  font-size: 14px;
-  font-weight: 500;
-  color: #e8e8e8;
+  font-size: 16px;
+  font-weight: 600;
+  color: #f1f1f1;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  margin-bottom: 4px;
+  margin-bottom: 5px;
   font-family: "Roboto", "Inter", sans-serif;
-  line-height: 1.4;
-  letter-spacing: 0.1px;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
 }
 
 .vid-info-meta {
-  font-size: 12px;
-  color: #aaa;
+  font-size: 13px;
+  color: #aaaaaa;
   font-family: "Roboto", "Inter", sans-serif;
   font-weight: 400;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
 }
 
 .vid-info-dot {

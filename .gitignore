@@ -1,11 +1,13 @@
 # Environment
 .env
 .env*
+!.env.example
 .claude*
 
 # Python
 venv/
 .venv/
+.venv-build/
 __pycache__/
 *.pyc
 *.pyo
@@ -14,12 +16,17 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
 
-# Downloads (temp files)
-backend/downloads/
+# Downloads (temp files) & secrets
+downloads/
+cookies.txt
+*.db
+*.lock
 
 # Dev tooling artifacts
 .playwright-mcp/
+.vscode/
 *.DS_Store
 
 # Node (legacy)
